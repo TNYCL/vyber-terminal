@@ -397,8 +397,16 @@ fn edited_document_keeps_text_selection_and_undo_after_source_window_closes(
         browser.update(cx, |b, cx| b.test_focus_document(window, cx));
     });
     target
-        .update(cx, |_, window, cx| window.render_frame(cx))
+        .update(cx, |_, window, cx| {
+            window.activate_window();
+            window.render_frame(cx);
+        })
         .unwrap();
+    cx.update(|cx| cx.dispatch_action(&gpui_kit::base::input::Copy));
+    assert_eq!(
+        cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some("han".into())
+    );
     let undo = if cfg!(target_os = "macos") {
         "cmd-z"
     } else {

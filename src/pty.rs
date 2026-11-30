@@ -9,40 +9,54 @@ use alacritty_terminal::{
 use polling::{PollMode, Poller};
 use std::{
     io::{self, Read},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-/// Pops every Kitty keyboard mode. It follows each shell prompt, so a
-/// program that exits or crashes without restoring the keyboard cannot leave
-/// Escape, Ctrl+C and the other keys encoded for itself. Windows' console
-/// drops those encodings for the programs that read console key events.
+/// Pops every Kitty keyboard mode after an application leaves the shell.
+#[cfg(test)]
 pub const KEYBOARD_RESET: &[u8] = b"\x1b[<65535u";
 
-/// A local Vyber prompt also ends mouse/focus reporting left behind by a
-/// crashed program or disconnected SSH session. Do not do this for arbitrary
-/// OSC 7 messages: remote applications can report their cwd while still running.
-pub const PROMPT_RESET: &[u8] = b"\x1b[<65535u\x1b[?9;1000;1002;1003;1004;1005;1006;1015;1016l";
+/// Unix shells emit this before drawing a prompt. Pop both keyboard stacks and
+/// return to the main screen without resetting its contents or scrollback.
+pub const UNIX_PROMPT_RESET: &str = concat!(
+    "\x1b[<65535u\x1b[?1049l\x1b[<65535u",
+    "\x1b[?1;9;1000;1002;1003;1004;1005;1006;1015;1016;2004l\x1b>\x1b[?25h",
+);
 
-/// The folder a shell prompt reports in the window title. PowerShell
-/// alternates the two prefixes, because the console reports a title only
-/// when it changes.
-pub fn prompt_cwd(title: &str) -> Option<&str> {
+/// Console shells alternate their title so each prompt reaches Vyber.
+const CONSOLE_PROMPT_RESET: &[u8] = b"\x1b[<65535u\x1b[?9;1000;1002;1003;1004;1005;1006;1015;1016l";
+
+pub fn shell_prompt_title(title: &str) -> Option<&str> {
     title
         .strip_prefix("__VYBER_CWD__")
         .or_else(|| title.strip_prefix("__VYBER_CWD2__"))
 }
 
-/// Whether an OSC message marks a shell prompt: Vyber's prompt title, or the
-/// working directory a shell reports (zsh does so before each prompt).
-fn marks_prompt(osc: &str) -> bool {
-    osc.starts_with("7;")
-        || osc
-            .strip_prefix("0;")
-            .or_else(|| osc.strip_prefix("2;"))
-            .is_some_and(|title| prompt_cwd(title).is_some())
+fn local_directory(osc: &str, token: &str) -> Option<(PathBuf, bool)> {
+    // Only a report from this pane's local shell may change its local root.
+    // OSC 7 can come from any terminal application, including an SSH peer.
+    let (report, console_prompt) = if let Some(report) = osc.strip_prefix("777;vyber;") {
+        (report, false)
+    } else {
+        let title = osc.strip_prefix("0;").or_else(|| osc.strip_prefix("2;"))?;
+        (shell_prompt_title(title)?, true)
+    };
+    let (report_token, directory) = report.split_once(';')?;
+    if report_token != token {
+        return None;
+    }
+    let directory = if directory.starts_with("file://") {
+        url::Url::parse(directory).ok()?.to_file_path().ok()?
+    } else {
+        PathBuf::from(directory)
+    };
+    directory
+        .is_absolute()
+        .then_some((directory, console_prompt))
 }
 
 const OSC52_LIMIT: usize = 1 << 20;
@@ -290,34 +304,39 @@ fn insert(buf: &mut [u8], len: usize, at: usize, extra: &[u8]) -> Option<usize> 
 pub struct Observer {
     parser: OscParser,
     proxy: Proxy,
+    prompt_token: String,
     /// ConPTY asks for win32-input-mode (private mode 9001) when it starts.
     win32_mode: ModeWatch,
     win32_input: Arc<AtomicBool>,
     /// An input mode reset that did not fit after the last read goes first in
     /// the next one.
-    reset_pending: Option<&'static [u8]>,
+    reset_pending: bool,
 }
 impl Observer {
-    pub fn new(proxy: Proxy, win32_input: Arc<AtomicBool>) -> Self {
+    pub fn new(proxy: Proxy, win32_input: Arc<AtomicBool>, prompt_token: String) -> Self {
         Self {
             parser: OscParser::default(),
             proxy,
+            prompt_token,
             win32_mode: ModeWatch::new(9001),
             win32_input,
-            reset_pending: None,
+            reset_pending: false,
         }
     }
     /// Room to keep free at the start of a read buffer of `len` bytes.
     fn lead(&self, len: usize) -> usize {
-        self.reset_pending
-            .filter(|reset| len > reset.len())
-            .map_or(0, |reset| reset.len())
+        if self.reset_pending && len > CONSOLE_PROMPT_RESET.len() {
+            CONSOLE_PROMPT_RESET.len()
+        } else {
+            0
+        }
     }
     /// Looks at `n` bytes read after `lead` free bytes and returns how many
     /// bytes of `bytes` the terminal should parse.
     fn observe(&mut self, bytes: &mut [u8], lead: usize, n: usize) -> usize {
         if lead > 0 {
-            bytes[..lead].copy_from_slice(self.reset_pending.take().unwrap());
+            bytes[..lead].copy_from_slice(CONSOLE_PROMPT_RESET);
+            self.reset_pending = false;
         }
         let data = lead..lead + n;
         if cfg!(windows)
@@ -327,24 +346,11 @@ impl Observer {
         }
         let mut prompt_end = None;
         for (osc, end) in self.parser.feed_at(&bytes[data.clone()]) {
-            if marks_prompt(&osc) {
-                let local_prompt = osc
-                    .strip_prefix("0;")
-                    .or_else(|| osc.strip_prefix("2;"))
-                    .is_some_and(|title| prompt_cwd(title).is_some());
-                let reset = if local_prompt {
-                    PROMPT_RESET
-                } else {
-                    KEYBOARD_RESET
-                };
-                prompt_end = Some((lead + end, reset));
-            }
-            if let Some(path) = osc.strip_prefix("7;")
-                && let Ok(url) = url::Url::parse(path)
-                && let Ok(path) = url.to_file_path()
-            {
-                self.proxy
-                    .send_event(Event::Title(format!("__VYBER_CWD__{}", path.display())));
+            if let Some((directory, console_prompt)) = local_directory(&osc, &self.prompt_token) {
+                self.proxy.local_directory(directory);
+                if console_prompt {
+                    prompt_end = Some(lead + end);
+                }
             }
             let message = osc
                 .strip_prefix("9;")
@@ -364,8 +370,8 @@ impl Observer {
         match prompt_end {
             // Right after the prompt's message, in stream order, so a program
             // started at this prompt negotiates on a clean keyboard.
-            Some((at, reset)) => insert(bytes, len, at, reset).unwrap_or_else(|| {
-                self.reset_pending = Some(reset);
+            Some(at) => insert(bytes, len, at, CONSOLE_PROMPT_RESET).unwrap_or_else(|| {
+                self.reset_pending = true;
                 len
             }),
             None => len,
@@ -427,8 +433,11 @@ impl OnResize for ObservedPty {
 }
 #[cfg(test)]
 mod tests {
-    use super::{KEYBOARD_RESET, ModeWatch, Observer, OscParser, PROMPT_RESET};
+    use super::{CONSOLE_PROMPT_RESET, ModeWatch, Observer, OscParser, UNIX_PROMPT_RESET};
+    use crate::terminal::{Proxy, PtyOutput};
     use std::sync::{Arc, atomic::AtomicBool};
+
+    const TOKEN: &str = "test-shell";
     #[test]
     fn split_osc_and_limits() {
         let mut p = OscParser::default();
@@ -456,10 +465,12 @@ mod tests {
         buf
     }
     #[test]
-    fn keyboard_reset_follows_each_prompt_in_stream_order() {
-        let (proxy, _events) = crate::terminal::Proxy::channel();
-        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)));
-        let prompt = b"\x1b]0;__VYBER_CWD__C:/repo\x07";
+    fn console_prompt_preserves_stream_order() {
+        let (proxy, events) = Proxy::channel();
+        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)), TOKEN.into());
+        let directory = std::env::temp_dir();
+        let prompt = format!("\x1b]0;__VYBER_CWD__{TOKEN};{}\x07", directory.display());
+        let prompt = prompt.as_bytes();
         let out = observe(
             &mut observer,
             &[b"out".as_slice(), prompt, b"$ "].concat(),
@@ -467,34 +478,29 @@ mod tests {
         );
         assert_eq!(
             out,
-            [b"out".as_slice(), prompt, PROMPT_RESET, b"$ "].concat()
+            [b"out".as_slice(), prompt, CONSOLE_PROMPT_RESET, b"$ "].concat()
         );
-        // PowerShell's alternate title and zsh's OSC 7 mark prompts too.
-        for (osc, reset) in [
-            (
-                b"\x1b]2;__VYBER_CWD2__C:\\repo\x1b\\".as_slice(),
-                PROMPT_RESET,
-            ),
-            (b"\x1b]7;file://host/repo\x07".as_slice(), KEYBOARD_RESET),
-        ] {
-            assert_eq!(observe(&mut observer, osc, 64), [osc, reset].concat());
-        }
-        // A program's own title is not a prompt.
-        let title = b"\x1b]0;codex\x07";
-        assert_eq!(observe(&mut observer, title, 64), title);
+        assert!(
+            matches!(events.try_recv().unwrap(), PtyOutput::LocalDirectory(path) if path == directory)
+        );
+        let alternate = format!("\x1b]2;__VYBER_CWD2__{TOKEN};{}\x1b\\", directory.display());
+        assert_eq!(
+            observe(&mut observer, alternate.as_bytes(), 64),
+            [alternate.as_bytes(), CONSOLE_PROMPT_RESET].concat()
+        );
         // A reset that does not fit goes first in the next read.
         assert_eq!(observe(&mut observer, prompt, 0), prompt);
         let mut next = vec![0; 64];
         let lead = observer.lead(next.len());
-        assert_eq!(lead, PROMPT_RESET.len());
+        assert_eq!(lead, CONSOLE_PROMPT_RESET.len());
         next[lead..lead + 3].copy_from_slice(b"abc");
         let len = observer.observe(&mut next, lead, 3);
-        assert_eq!(&next[..len], [PROMPT_RESET, b"abc"].concat());
+        assert_eq!(&next[..len], [CONSOLE_PROMPT_RESET, b"abc"].concat());
         assert_eq!(observer.lead(64), 0);
     }
 
     #[test]
-    fn local_prompt_clears_mouse_and_focus_modes_after_disconnect() {
+    fn directory_reports_preserve_tui_modes_until_the_local_prompt() {
         use alacritty_terminal::{
             grid::Dimensions,
             term::{Config, Term, TermMode},
@@ -512,31 +518,55 @@ mod tests {
                 80
             }
         }
-        let (proxy, _events) = crate::terminal::Proxy::channel();
-        let mut term = Term::new(Config::default(), &Size, proxy.clone());
+        let (proxy, events) = Proxy::channel();
+        let config = Config {
+            kitty_keyboard: true,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &Size, proxy.clone());
         let mut parser: ansi::Processor = ansi::Processor::new();
-        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)));
-        parser.advance(&mut term, b"\x1b[?1003;1004;1006h");
+        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)), TOKEN.into());
+        let stale_modes = TermMode::MOUSE_MOTION
+            | TermMode::FOCUS_IN_OUT
+            | TermMode::SGR_MOUSE
+            | TermMode::APP_CURSOR
+            | TermMode::APP_KEYPAD
+            | TermMode::BRACKETED_PASTE
+            | TermMode::ALT_SCREEN
+            | TermMode::DISAMBIGUATE_ESC_CODES;
+        parser.advance(&mut term, b"local history\r\n\x1b[>1u\x1b[?1049h");
+        parser.advance(&mut term, b"\x1b[>1u\x1b[?1;1003;1004;1006;2004h\x1b=");
+        assert!(term.mode().contains(stale_modes));
+
+        for report in [
+            b"\x1b]7;file://remote/home/user\x07".as_slice(),
+            b"\x1b]7;file://localhost/home/user\x07",
+        ] {
+            parser.advance(&mut term, &observe(&mut observer, report, 64));
+            assert!(term.mode().contains(stale_modes));
+        }
         assert!(
-            term.mode()
-                .contains(TermMode::MOUSE_MOTION | TermMode::FOCUS_IN_OUT)
+            events
+                .try_iter()
+                .all(|event| !matches!(event, PtyOutput::LocalDirectory(_)))
         );
-        // A remote cwd update must not stop a running application's mouse input.
-        parser.advance(
-            &mut term,
-            &observe(&mut observer, b"\x1b]7;file://remote/home/user\x07", 64),
-        );
-        assert!(
-            term.mode()
-                .contains(TermMode::MOUSE_MOTION | TermMode::FOCUS_IN_OUT)
-        );
-        let reset = observe(&mut observer, b"\x1b]0;__VYBER_CWD__C:/repo\x07", 64);
-        parser.advance(&mut term, &reset);
-        assert!(
-            !term
-                .mode()
-                .intersects(TermMode::MOUSE_MODE | TermMode::FOCUS_IN_OUT | TermMode::SGR_MOUSE)
-        );
+        let local = url::Url::from_directory_path(std::env::temp_dir()).unwrap();
+        let report = format!("\x1b]777;vyber;{TOKEN};{local}\x07");
+        let bytes = observe(&mut observer, report.as_bytes(), 64);
+        parser.advance(&mut term, &bytes);
+        assert!(term.mode().contains(stale_modes));
+        assert!(events.try_iter().any(
+            |event| matches!(event, PtyOutput::LocalDirectory(path) if path == std::env::temp_dir())
+        ));
+
+        parser.advance(&mut term, UNIX_PROMPT_RESET.as_bytes());
+        assert!(!term.mode().intersects(stale_modes));
+        let screen: String = term
+            .renderable_content()
+            .display_iter
+            .map(|cell| cell.c)
+            .collect();
+        assert!(screen.contains("local history"));
         // A later program can negotiate mouse input normally again.
         parser.advance(&mut term, b"\x1b[?1003;1004;1006h");
         assert!(
@@ -565,10 +595,10 @@ mod tests {
                 80
             }
         }
-        let (proxy, events) = crate::terminal::Proxy::channel();
+        let (proxy, events) = Proxy::channel();
         let mut term = Term::new(Config::default(), &Size, proxy.clone());
         let mut parser: ansi::Processor = ansi::Processor::new();
-        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)));
+        let mut observer = Observer::new(proxy, Arc::new(AtomicBool::new(false)), TOKEN.into());
         let mut run = |chunks: &[&[u8]]| -> Vec<(ClipboardType, String)> {
             for chunk in chunks {
                 let bytes = observe(&mut observer, chunk, 64);
@@ -577,7 +607,7 @@ mod tests {
             events
                 .try_iter()
                 .filter_map(|event| match event {
-                    Event::ClipboardStore(kind, text) => Some((kind, text)),
+                    PtyOutput::Event(Event::ClipboardStore(kind, text)) => Some((kind, text)),
                     _ => None,
                 })
                 .collect()

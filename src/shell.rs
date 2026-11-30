@@ -1,16 +1,44 @@
 #[cfg(unix)]
-use std::{collections::HashMap, ffi::OsString};
+use std::ffi::OsString;
+use std::{collections::HashMap, path::Path};
+
+pub fn prompt_token() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    rustls::crypto::ring::default_provider()
+        .secure_random
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("Could not create the shell integration token"))?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn integration_dir(prefix: &str) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+fn bash_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    let path = if cfg!(windows) {
+        path.replace('\\', "/")
+    } else {
+        path.into_owned()
+    };
+    path.replace('\'', "'\\''")
+}
 
 /// Prefer native OpenSSH in ConPTY-backed Git Bash sessions. The MSYS2 SSH
 /// client can exit with `poll: No error` on a console resize (Git for Windows
 /// #6413). Install the function at the first prompt, after login profiles,
 /// while leaving user aliases/functions and the inherited prompt hook intact.
-pub fn windows_bash_prompt(inherited: &str, native_ssh: Option<&std::path::Path>) -> String {
+fn windows_bash_prompt(inherited: &str, native_ssh: Option<&Path>, token: &str) -> String {
     let ssh = native_ssh.map_or_else(String::new, |path| {
-        let path = path
-            .to_string_lossy()
-            .replace('\\', "/")
-            .replace('\'', "'\\''");
+        let path = bash_path(path);
         format!(
             "if ! declare -F ssh >/dev/null && ! alias ssh >/dev/null 2>&1; then\n\
              function ssh {{ MSYS2_ARG_CONV_EXCL='*' command '{path}' \"$@\"; }}\n\
@@ -24,19 +52,55 @@ pub fn windows_bash_prompt(inherited: &str, native_ssh: Option<&std::path::Path>
          else\n\
          __vyber_prompt_mark=0; __vyber_prompt_title=__VYBER_CWD2__\n\
          fi\n\
-         printf '\\033]0;%s%s\\007' \"$__vyber_prompt_title\" \"$(pwd -W)\"; (exit \"$__vyber_status\")"
+         printf '\\033]0;%s{token};%s\\007' \"$__vyber_prompt_title\" \"$(pwd -W)\"; (exit \"$__vyber_status\")"
     )
+}
+
+pub fn bash_integration(
+    env: &mut HashMap<String, String>,
+    native_ssh: Option<&Path>,
+    token: &str,
+) -> anyhow::Result<tempfile::TempDir> {
+    let inherited = std::env::var("PROMPT_COMMAND").unwrap_or_default();
+    let script = if cfg!(windows) {
+        env.insert("CHERE_INVOKING".into(), "1".into());
+        windows_bash_prompt(&inherited, native_ssh, token)
+    } else {
+        let reset = crate::pty::UNIX_PROMPT_RESET;
+        format!(
+            r#"{inherited}
+__vyber_status=$?
+builtin printf '%s' '{reset}'
+if [[ $PWD != *[[:cntrl:]]* ]]; then
+    builtin printf '\033]777;vyber;{token};%s\007' "$PWD"
+fi
+(exit "$__vyber_status")
+"#
+        )
+    };
+    // Keep the token out of exported variables inherited by programs such as ssh.
+    let directory = integration_dir("vyber-bash-")?;
+    let path = directory.path().join("prompt.bash");
+    std::fs::write(&path, script)?;
+    env.insert(
+        "PROMPT_COMMAND".into(),
+        format!("builtin source '{}'", bash_path(&path)),
+    );
+    Ok(directory)
 }
 
 #[cfg(unix)]
 pub fn zsh_integration(
     env: &mut HashMap<String, String>,
     original_zdotdir: Option<OsString>,
+    token: &str,
 ) -> anyhow::Result<tempfile::TempDir> {
-    let directory = tempfile::Builder::new().prefix("vyber-zsh-").tempdir()?;
+    let directory = integration_dir("vyber-zsh-")?;
     std::fs::write(
         directory.path().join(".zshenv"),
-        include_str!("../assets/shell-integration/zsh.zsh"),
+        include_str!("../assets/shell-integration/zsh.zsh")
+            .replace("@VYBER_PROMPT_TOKEN@", token)
+            .replace("@VYBER_PROMPT_RESET@", crate::pty::UNIX_PROMPT_RESET),
     )?;
     for name in [".zprofile", ".zshrc", ".zlogin"] {
         let finish = match name {
@@ -82,7 +146,8 @@ mod tests {
             "#!/bin/sh\ntest \"$MSYS2_ARG_CONV_EXCL\" = '*' || exit 91\nprintf '<%s>\\n' \"$@\"\nexit 23\n",
         )?;
         std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755))?;
-        let hook = windows_bash_prompt("printf 'INHERITED\\n'; (exit 17)", Some(&ssh));
+        let hook =
+            windows_bash_prompt("printf 'INHERITED\\n'; (exit 17)", Some(&ssh), "test-shell");
         for (setup, invocation, expected) in [
             (
                 "",
@@ -113,8 +178,8 @@ mod tests {
             );
             let markers = OscParser::default().feed(&output.stdout);
             assert_eq!(markers.len(), 2, "{markers:?}");
-            assert!(markers[0].starts_with("0;__VYBER_CWD__"));
-            assert!(markers[1].starts_with("0;__VYBER_CWD2__"));
+            assert!(markers[0].starts_with("0;__VYBER_CWD__test-shell;"));
+            assert!(markers[1].starts_with("0;__VYBER_CWD2__test-shell;"));
         }
         // An absent Windows client leaves the shell's normal SSH resolution alone.
         let output = std::process::Command::new("bash")
@@ -124,7 +189,7 @@ mod tests {
                 "-c",
                 "pwd() { builtin pwd; }; eval \"$1\"; ! declare -F ssh",
                 "vyber-test",
-                &windows_bash_prompt("", None),
+                &windows_bash_prompt("", None, "test-shell"),
             ])
             .output()?;
         assert!(output.status.success(), "{output:?}");
@@ -149,7 +214,11 @@ mod tests {
             "VYBER_STARTUP_ORDER+=\".zshrc \"\ntypeset VYBER_PROFILE_VALUE=preserved\nfunction user_prompt_hook() { :; }\nprecmd_functions=(user_prompt_hook)\n",
         )?;
         let mut env = HashMap::new();
-        let _integration = zsh_integration(&mut env, Some(profiles.path().as_os_str().to_owned()))?;
+        let _integration = zsh_integration(
+            &mut env,
+            Some(profiles.path().as_os_str().to_owned()),
+            "test-shell",
+        )?;
         let output = std::process::Command::new("/bin/zsh")
             .args([
                 "-l",
@@ -160,10 +229,11 @@ mod tests {
                 [[ $ZDOTDIR == $VYBER_TEST_PROFILES ]] || exit 11
                 [[ $HISTFILE != */vyber-zsh-*/.zsh_history ]] || exit 12
                 [[ ${precmd_functions[(Ie)user_prompt_hook]} -gt 0 ]] || exit 13
-                [[ ${#${(M)precmd_functions:#__vyber_report_cwd}} == 1 ]] || exit 14
+                [[ ${#${(M)precmd_functions:#__vyber_prompt}} == 1 ]] || exit 14
                 [[ $VYBER_PROFILE_VALUE == preserved ]] || exit 16
                 cd -- "$VYBER_TEST_TARGET" || exit 15
                 print -r -- 'VYBER_TEST_DONE'
+                __vyber_prompt
             "#,
             ])
             .current_dir(&root_path)
@@ -183,7 +253,7 @@ mod tests {
         let directories = messages
             .iter()
             .filter_map(|message| {
-                url::Url::parse(message.strip_prefix("7;")?)
+                url::Url::parse(message.strip_prefix("777;vyber;test-shell;")?)
                     .ok()?
                     .to_file_path()
                     .ok()
@@ -191,7 +261,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(directories.contains(&root_path), "{messages:?}");
         assert!(directories.contains(&target), "{messages:?}");
-        assert!(String::from_utf8_lossy(&output.stdout).contains("VYBER_TEST_DONE"));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let (cd, prompt) = text.split_once("VYBER_TEST_DONE\n").unwrap();
+        assert!(!cd.contains(crate::pty::UNIX_PROMPT_RESET));
+        assert!(prompt.starts_with(crate::pty::UNIX_PROMPT_RESET));
         Ok(())
     }
 }
