@@ -18,6 +18,7 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant is inherited through pinned GPUI/Kit Linux D-Bus stack (zbus 5.19); maintenance-only advisory after merge into zbus 6.0, replace on upstream upgrade." },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names is inherited through pinned GPUI/Kit Linux D-Bus stack (zbus 5.19); maintenance-only advisory after merge into zbus 6.0, replace on upstream upgrade." },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive is inherited through pinned GPUI/Kit Linux D-Bus stack (zbus 5.19); maintenance-only advisory after merge into zbus 6.0, replace on upstream upgrade." },
+    { id = "RUSTSEC-2026-0543", reason = "Maintenance-only advisory. Remove this exception when Vyber and its pinned GPUI dependencies migrate to a maintained date and time library." },
 ]
 
 [licenses]
