@@ -2445,6 +2445,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{zoom}-0"), ResetFontSize, None),
     ]);
     if cfg!(target_os = "macos") {
+        use gpui_kit::base::input::{Copy, Paste};
+
+        cx.bind_keys([
+            KeyBinding::new("cmd-c", Copy, None),
+            KeyBinding::new("cmd-v", Paste, None),
+            KeyBinding::new("cmd-n", NewTerminal, None),
+            KeyBinding::new("cmd-shift-d", SplitDown, None),
+            KeyBinding::new("cmd-shift-k", Checkpoint, None),
+        ]);
         cx.set_menus([
             Menu::new("Vyber").items([
                 MenuItem::action("Check for Updates…", CheckForUpdates),
@@ -2456,11 +2465,10 @@ pub fn bind_keys(cx: &mut App) {
                 MenuItem::action("Open folder…", OpenFolder),
                 MenuItem::action("Close file, panel or terminal", ClosePane),
             ]),
-        ]);
-        cx.bind_keys([
-            KeyBinding::new("cmd-n", NewTerminal, None),
-            KeyBinding::new("cmd-shift-d", SplitDown, None),
-            KeyBinding::new("cmd-shift-k", Checkpoint, None),
+            Menu::new("Edit").items([
+                MenuItem::action("Copy", Copy),
+                MenuItem::action("Paste", Paste),
+            ]),
         ]);
     }
 }

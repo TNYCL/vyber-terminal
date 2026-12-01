@@ -10,6 +10,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, NamedColor},
 };
 use gpui::{prelude::*, *};
+use gpui_kit::base::input::{Copy, Paste};
 use gpui_kit::component::{
     Sizable,
     input::{Input, InputEvent, InputState},
@@ -35,12 +36,21 @@ pub use links::FileLink;
 #[derive(Clone)]
 pub struct Proxy {
     dirty: Arc<AtomicBool>,
-    sender: mpsc::Sender<Event>,
+    sender: mpsc::Sender<PtyOutput>,
 }
 
-#[cfg(test)]
+pub(crate) enum PtyOutput {
+    Event(Event),
+    LocalDirectory(PathBuf),
+}
+
 impl Proxy {
-    pub fn channel() -> (Self, mpsc::Receiver<Event>) {
+    pub(crate) fn local_directory(&self, directory: PathBuf) {
+        let _ = self.sender.send(PtyOutput::LocalDirectory(directory));
+    }
+
+    #[cfg(test)]
+    pub fn channel() -> (Self, mpsc::Receiver<PtyOutput>) {
         let (sender, events) = mpsc::channel();
         let proxy = Self {
             dirty: Arc::new(AtomicBool::new(false)),
@@ -102,21 +112,19 @@ pub enum TerminalEvent {
 }
 impl EventEmitter<TerminalEvent> for Terminal {}
 
-actions!(vyber_terminal, [TerminalTab, TerminalBackTab, TerminalCopy]);
+actions!(
+    vyber_terminal,
+    [TerminalTab, TerminalBackTab, TerminalControlC]
+);
 
 pub fn bind_keys(cx: &mut App) {
+    let terminal = Some("Terminal && !Input");
     cx.bind_keys([
-        KeyBinding::new("tab", TerminalTab, Some("Terminal && !Input")),
-        KeyBinding::new("shift-tab", TerminalBackTab, Some("Terminal && !Input")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-c"
-            } else {
-                "ctrl-c"
-            },
-            TerminalCopy,
-            Some("Terminal && !Input"),
-        ),
+        KeyBinding::new("tab", TerminalTab, terminal),
+        KeyBinding::new("shift-tab", TerminalBackTab, terminal),
+        KeyBinding::new("ctrl-c", TerminalControlC, terminal),
+        KeyBinding::new("ctrl-shift-c", Copy, terminal),
+        KeyBinding::new("ctrl-shift-v", Paste, terminal),
     ]);
 }
 
@@ -173,7 +181,7 @@ pub struct Terminal {
     pub focus: FocusHandle,
     pub term: Arc<FairMutex<Term<Proxy>>>,
     sender: EventLoopSender,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<PtyOutput>,
     dirty: Arc<AtomicBool>,
     /// Set while ConPTY takes keys as win32-input-mode events.
     win32_input: Arc<AtomicBool>,
@@ -208,19 +216,17 @@ pub struct Terminal {
     search_visible: bool,
     search_origin: Option<TermPoint>,
     search_subscription: Option<Subscription>,
-    #[cfg(unix)]
     _shell_integration: Option<tempfile::TempDir>,
 }
 pub struct Backend {
     term: Arc<FairMutex<Term<Proxy>>>,
     sender: EventLoopSender,
-    events: mpsc::Receiver<Event>,
+    events: mpsc::Receiver<PtyOutput>,
     dirty: Arc<AtomicBool>,
     win32_input: Arc<AtomicBool>,
     program: String,
     shell: Option<u32>,
     process: crate::processes::TerminalProcess,
-    #[cfg(unix)]
     shell_integration: Option<tempfile::TempDir>,
 }
 impl Drop for Terminal {
@@ -243,6 +249,7 @@ impl Terminal {
         self.hovered_link = None;
     }
     pub fn prepare(id: usize, root: &Path, shell: Option<&str>) -> anyhow::Result<Backend> {
+        let prompt_token = crate::shell::prompt_token()?;
         let (sender, events) = mpsc::channel();
         let dirty = Arc::new(AtomicBool::new(true));
         let proxy = Proxy {
@@ -274,9 +281,23 @@ impl Terminal {
         let args = if program.to_lowercase().contains("powershell")
             || program.to_lowercase().contains("pwsh")
         {
-            // The console reports only a changed title, so the prefix
-            // alternates and every prompt reaches Vyber (see `pty::prompt_cwd`).
-            vec!["-NoLogo".into(),"-NoExit".into(),"-Command".into(),"if (-not (Get-Module PSReadLine)) { Import-Module PSReadLine -ErrorAction SilentlyContinue }; $global:VyberOriginalPrompt = $function:prompt; function global:prompt { $global:VyberPromptMark = -not $global:VyberPromptMark; $Host.UI.RawUI.WindowTitle = $(if ($global:VyberPromptMark) { '__VYBER_CWD__' } else { '__VYBER_CWD2__' }) + (Get-Location).Path; & $global:VyberOriginalPrompt }".into()]
+            // The console reports a title when it changes. Alternate the title on each prompt.
+            let setup = r#"
+if (-not (Get-Module PSReadLine)) { Import-Module PSReadLine -ErrorAction SilentlyContinue }
+$global:VyberOriginalPrompt = $function:prompt
+function global:prompt {
+    $global:VyberPromptMark = -not $global:VyberPromptMark
+    $marker = if ($global:VyberPromptMark) { '__VYBER_CWD__' } else { '__VYBER_CWD2__' }
+    $Host.UI.RawUI.WindowTitle = $marker + '@VYBER_PROMPT_TOKEN@;' + (Get-Location).Path
+    & $global:VyberOriginalPrompt
+}
+"#;
+            vec![
+                "-NoLogo".into(),
+                "-NoExit".into(),
+                "-Command".into(),
+                setup.replace("@VYBER_PROMPT_TOKEN@", &prompt_token),
+            ]
         } else if is_windows_bash {
             vec!["--login".into(), "-i".into()]
         } else if ["zsh", "bash", "fish", "sh"].iter().any(|name| {
@@ -302,27 +323,19 @@ impl Terminal {
         env.insert("COLORTERM".into(), "truecolor".into());
         env.insert("TERM_PROGRAM".into(), "Vyber".into());
         env.insert("VYBER_PANE_ID".into(), id.to_string());
-        if is_windows_bash {
-            // Preserve the requested directory and report cd changes without modifying profiles.
-            env.insert("CHERE_INVOKING".into(), "1".into());
-            let inherited = std::env::var("PROMPT_COMMAND").unwrap_or_default();
+        let shell_integration = if is_bash {
             #[cfg(windows)]
             let native_ssh = crate::platform::windows_openssh_path();
             #[cfg(not(windows))]
             let native_ssh: Option<PathBuf> = None;
-            env.insert(
-                "PROMPT_COMMAND".into(),
-                crate::shell::windows_bash_prompt(&inherited, native_ssh.as_deref()),
-            );
-        }
-        #[cfg(unix)]
-        if is_bash {
-            let inherited = std::env::var("PROMPT_COMMAND").unwrap_or_default();
-            env.insert(
-                "PROMPT_COMMAND".into(),
-                format!("{inherited}\n__vyber_status=$?; printf '\\033]0;__VYBER_CWD__%s\\007' \"$PWD\"; (exit \"$__vyber_status\")"),
-            );
-        }
+            Some(crate::shell::bash_integration(
+                &mut env,
+                native_ssh.as_deref(),
+                &prompt_token,
+            )?)
+        } else {
+            None
+        };
         #[cfg(unix)]
         let shell_integration = if Path::new(&program)
             .file_stem()
@@ -331,9 +344,10 @@ impl Terminal {
             Some(crate::shell::zsh_integration(
                 &mut env,
                 std::env::var_os("ZDOTDIR"),
+                &prompt_token,
             )?)
         } else {
-            None
+            shell_integration
         };
         // Windows passes "ignore Ctrl+C" from a process to its children. Vyber
         // inherits it when a parent that ignores Ctrl+C starts it, and then
@@ -376,7 +390,7 @@ impl Terminal {
         let win32_input = Arc::new(AtomicBool::new(false));
         let pty = crate::pty::ObservedPty::new(
             pty,
-            crate::pty::Observer::new(proxy.clone(), win32_input.clone()),
+            crate::pty::Observer::new(proxy.clone(), win32_input.clone(), prompt_token),
         );
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let sender = event_loop.channel();
@@ -390,7 +404,6 @@ impl Terminal {
             program,
             shell,
             process,
-            #[cfg(unix)]
             shell_integration,
         })
     }
@@ -404,7 +417,6 @@ impl Terminal {
             program,
             shell,
             process,
-            #[cfg(unix)]
             shell_integration,
         } = backend;
         let config = cx.global::<crate::config::Config>();
@@ -476,7 +488,6 @@ impl Terminal {
             search_visible: false,
             search_origin: None,
             search_subscription: None,
-            #[cfg(unix)]
             _shell_integration: shell_integration,
         }
     }
@@ -615,15 +626,20 @@ impl Terminal {
             self.link_notice = None;
             changed = true;
         }
-        for event in self.events.try_iter().take(1024) {
+        for output in self.events.try_iter().take(1024) {
             changed = true;
+            let event = match output {
+                PtyOutput::Event(event) => event,
+                PtyOutput::LocalDirectory(directory) => {
+                    self.root = directory;
+                    continue;
+                }
+            };
             match event {
                 Event::Title(t) => {
-                    if let Some(path) = crate::pty::prompt_cwd(&t) {
-                        self.root = PathBuf::from(path);
-                    } else if let Some(message) = t.strip_prefix("__VYBER_NOTIFY__") {
+                    if let Some(message) = t.strip_prefix("__VYBER_NOTIFY__") {
                         self.notification = Some(message.into());
-                    } else {
+                    } else if crate::pty::shell_prompt_title(&t).is_none() {
                         self.title = if t.ends_with(".exe") {
                             Path::new(&t)
                                 .file_stem()
@@ -755,6 +771,25 @@ impl Terminal {
             .selection_to_string()
             .filter(|text| !text.is_empty())
     }
+    fn copy_selection(&self, cx: &App) -> bool {
+        let Some(text) = self.selected_text() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+    fn paste_clipboard(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .filter(|text| !text.is_empty())
+        else {
+            return false;
+        };
+        self.paste(&text);
+        cx.notify();
+        true
+    }
     fn finish_selection(&mut self, cx: &mut Context<Self>) -> bool {
         if !std::mem::replace(&mut self.selecting, false) {
             return false;
@@ -776,8 +811,7 @@ impl Terminal {
         true
     }
     fn copy_or_interrupt(&mut self, copy_selection: bool, cx: &mut Context<Self>) {
-        if copy_selection && let Some(text) = self.selected_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        if copy_selection && self.copy_selection(cx) {
             self.term.lock().selection = None;
             cx.notify();
             return;
@@ -793,17 +827,25 @@ impl Terminal {
             cx.notify();
         }
     }
-    fn copy_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) {
-            cx.propagate();
-            return;
-        }
-        if cfg!(target_os = "macos") {
-            if let Some(text) = self.selected_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+    fn copy_action(&mut self, _: &Copy, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            self.copy_selection(cx);
         } else {
+            cx.propagate();
+        }
+    }
+    fn paste_action(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            self.paste_clipboard(cx);
+        } else {
+            cx.propagate();
+        }
+    }
+    fn control_c(&mut self, _: &TerminalControlC, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
             self.copy_or_interrupt(cfg!(windows), cx);
+        } else {
+            cx.propagate();
         }
     }
     fn track_typing(&mut self, text: &str) {
@@ -880,31 +922,22 @@ impl Terminal {
             cx.notify();
             return;
         }
-        let application = key.modifiers.platform || (key.modifiers.control && key.modifiers.shift);
-        if application && key.key == "c" {
-            if let Some(text) = self.selected_text() {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
+        if !self.focus.is_focused(window) || (cfg!(target_os = "macos") && key.modifiers.platform) {
+            return;
+        }
+        if key.modifiers.platform && key.key == "c" {
+            self.copy_selection(cx);
             cx.stop_propagation();
             return;
         }
-        if application && key.key == "v" {
-            if let Some(text) = cx
-                .read_from_clipboard()
-                .and_then(|i| i.text())
-                .filter(|text| !text.is_empty())
-            {
-                self.paste(&text);
-                cx.notify();
-            }
+        if key.modifiers.platform && key.key == "v" {
+            self.paste_clipboard(cx);
             cx.stop_propagation();
             return;
         }
         if key.key == "insert" && !key.modifiers.alt && !key.modifiers.platform {
             if key.modifiers.control && !key.modifiers.shift {
-                if let Some(text) = self.selected_text() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
+                self.copy_selection(cx);
                 cx.stop_propagation();
                 return;
             }
@@ -917,16 +950,6 @@ impl Terminal {
                 return;
             }
         }
-        if key.key == "c"
-            && key.modifiers.control
-            && !key.modifiers.shift
-            && !key.modifiers.alt
-            && !key.modifiers.platform
-        {
-            self.copy_or_interrupt(cfg!(windows), cx);
-            cx.stop_propagation();
-            return;
-        }
         // Ctrl+V pastes text, as in Windows Terminal. Without text on the
         // clipboard (an image, files) the program gets the key and reads the
         // clipboard itself, as Codex does for images.
@@ -935,14 +958,9 @@ impl Terminal {
             && key.modifiers.control
             && !key.modifiers.shift
             && !key.modifiers.alt
-            && let Some(text) = cx
-                .read_from_clipboard()
-                .and_then(|i| i.text())
-                .filter(|text| !text.is_empty())
+            && self.paste_clipboard(cx)
         {
-            self.paste(&text);
             cx.stop_propagation();
-            cx.notify();
             return;
         }
         if let Some(bytes) = self.key_input(
@@ -974,7 +992,6 @@ impl Terminal {
             cx.stop_propagation();
             cx.notify();
         }
-        let _ = window;
     }
     fn mouse(&mut self, point: Point<Pixels>, button: u8, release: bool) -> bool {
         let term = self.term.lock();
@@ -1397,9 +1414,9 @@ impl Render for Terminal {
             .on_action(
                 cx.listener(|this, _: &TerminalBackTab, window, cx| this.tab(true, window, cx)),
             )
-            .on_action(
-                cx.listener(|this, _: &TerminalCopy, window, cx| this.copy_action(window, cx)),
-            )
+            .on_action(cx.listener(Self::copy_action))
+            .on_action(cx.listener(Self::paste_action))
+            .on_action(cx.listener(Self::control_c))
             .on_key_down(cx.listener(Self::key))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1513,8 +1530,7 @@ impl Render for Terminal {
                         return;
                     }
                     window.focus(&this.focus, cx);
-                    if let Some(text) = this.selected_text() {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if this.copy_selection(cx) {
                         this.term.lock().selection = None;
                         this.selecting = false;
                         this.right_click_consumed = true;
@@ -1526,14 +1542,7 @@ impl Render for Terminal {
                         return;
                     }
                     this.right_click_consumed = true;
-                    if let Some(text) = cx
-                        .read_from_clipboard()
-                        .and_then(|i| i.text())
-                        .filter(|text| !text.is_empty())
-                    {
-                        this.paste(&text);
-                        cx.notify();
-                    }
+                    this.paste_clipboard(cx);
                     cx.stop_propagation();
                 }),
             )
@@ -2142,7 +2151,7 @@ fn palette(index: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::key_bytes;
+    use super::{PtyOutput, key_bytes};
     use alacritty_terminal::term::TermMode;
 
     fn screen(rows: &[&str], width: usize) -> Vec<Vec<(char, bool)>> {
@@ -2335,10 +2344,10 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 for event in backend.events.try_iter() {
                     match event {
-                        Event::PtyWrite(text) => {
+                        PtyOutput::Event(Event::PtyWrite(text)) => {
                             let _ = backend.sender.send(Msg::Input(text.into_bytes().into()));
                         }
-                        Event::ColorRequest(i, f) => {
+                        PtyOutput::Event(Event::ColorRequest(i, f)) => {
                             let c = super::palette(i);
                             let text = f(alacritty_terminal::vte::ansi::Rgb {
                                 r: (c >> 16) as u8,
@@ -2443,8 +2452,8 @@ mod tests {
         while std::time::Instant::now() < deadline {
             for event in backend.events.try_iter() {
                 match event {
-                    Event::ChildExit(_) | Event::Exit => exited = true,
-                    Event::PtyWrite(text) => {
+                    PtyOutput::Event(Event::ChildExit(_) | Event::Exit) => exited = true,
+                    PtyOutput::Event(Event::PtyWrite(text)) => {
                         let _ = backend.sender.send(Msg::Input(text.into_bytes().into()));
                     }
                     _ => {}
@@ -2481,7 +2490,7 @@ mod tests {
         }
         fn pump(&self) {
             for event in self.0.events.try_iter() {
-                if let Event::PtyWrite(text) = event {
+                if let PtyOutput::Event(Event::PtyWrite(text)) = event {
                     self.send(text.as_bytes());
                 }
             }
@@ -2765,8 +2774,8 @@ mod tests {
         while std::time::Instant::now() < deadline {
             for event in backend.events.try_iter() {
                 match event {
-                    Event::ChildExit(_) | Event::Exit => exited = true,
-                    Event::PtyWrite(text) => {
+                    PtyOutput::Event(Event::ChildExit(_) | Event::Exit) => exited = true,
+                    PtyOutput::Event(Event::PtyWrite(text)) => {
                         let _ = backend.sender.send(Msg::Input(text.into_bytes().into()));
                     }
                     _ => {}
@@ -2807,7 +2816,7 @@ mod tests {
             let mut output = String::new();
             while std::time::Instant::now() < deadline {
                 for event in backend.events.try_iter() {
-                    if let Event::PtyWrite(text) = event {
+                    if let PtyOutput::Event(Event::PtyWrite(text)) = event {
                         let _ = backend.sender.send(Msg::Input(text.into_bytes().into()));
                     }
                 }
@@ -2890,13 +2899,9 @@ mod tests {
             while std::time::Instant::now() < deadline {
                 for event in backend.events.try_iter() {
                     match event {
-                        Event::Title(title) => {
-                            if let Some(path) = crate::pty::prompt_cwd(&title) {
-                                cwd = Some(std::path::PathBuf::from(path));
-                            }
-                        }
-                        Event::ChildExit(_) | Event::Exit => exited = true,
-                        Event::PtyWrite(text) => {
+                        PtyOutput::LocalDirectory(path) => cwd = Some(path),
+                        PtyOutput::Event(Event::ChildExit(_) | Event::Exit) => exited = true,
+                        PtyOutput::Event(Event::PtyWrite(text)) => {
                             let _ = backend.sender.send(Msg::Input(text.into_bytes().into()));
                         }
                         _ => {}
@@ -3002,10 +3007,9 @@ mod tests {
         let mut term = alacritty_terminal::Term::new(config, &Size { cols: 80, rows: 24 }, proxy);
         let mut parser: alacritty_terminal::vte::ansi::Processor = Default::default();
         parser.advance(&mut term, b"\x1b[?u");
-        assert!(
-            rx.try_iter()
-                .any(|event| matches!(event, Event::PtyWrite(text) if text == "\x1b[?0u"))
-        );
+        assert!(rx.try_iter().any(
+            |event| matches!(event, PtyOutput::Event(Event::PtyWrite(text)) if text == "\x1b[?0u")
+        ));
 
         parser.advance(&mut term, b"\x1b[>1u");
         assert!(term.mode().contains(TermMode::DISAMBIGUATE_ESC_CODES));
@@ -3321,7 +3325,7 @@ mod link_interaction_tests {
 
 #[cfg(test)]
 mod clipboard_interaction_tests {
-    use super::{ClipboardType, Event, Proxy, Size, Terminal};
+    use super::{ClipboardType, Copy, Event, Paste, Proxy, PtyOutput, Size, Terminal};
     use alacritty_terminal::{sync::FairMutex, term::Term};
     use gpui::{
         AppContext as _, ClipboardItem, InteractiveElement, IntoElement, KeyDownEvent, Keystroke,
@@ -3337,7 +3341,7 @@ mod clipboard_interaction_tests {
         tempfile::TempDir,
         gpui::Entity<Terminal>,
         &'a mut gpui::VisualTestContext,
-        mpsc::Sender<Event>,
+        mpsc::Sender<PtyOutput>,
     ) {
         let root = tempfile::tempdir().unwrap();
         let shell = if cfg!(windows) { "cmd.exe" } else { "/bin/sh" };
@@ -3385,10 +3389,10 @@ mod clipboard_interaction_tests {
         let (_root, view, cx, event_tx) = fixture(cx, 9910, b"ssh output");
         cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("before".into())));
         event_tx
-            .send(Event::ClipboardStore(
+            .send(PtyOutput::Event(Event::ClipboardStore(
                 ClipboardType::Clipboard,
                 "copied over ssh".into(),
-            ))
+            )))
             .unwrap();
         view.update(cx, |terminal, cx| terminal.poll(cx));
         assert_eq!(
@@ -3398,10 +3402,10 @@ mod clipboard_interaction_tests {
 
         // An empty OSC 52 sequence must not wipe existing clipboard text.
         event_tx
-            .send(Event::ClipboardStore(
+            .send(PtyOutput::Event(Event::ClipboardStore(
                 ClipboardType::Clipboard,
                 String::new(),
-            ))
+            )))
             .unwrap();
         view.update(cx, |terminal, cx| terminal.poll(cx));
         assert_eq!(
@@ -3410,10 +3414,10 @@ mod clipboard_interaction_tests {
         );
 
         event_tx
-            .send(Event::ClipboardStore(
+            .send(PtyOutput::Event(Event::ClipboardStore(
                 ClipboardType::Selection,
                 "primary ssh".into(),
-            ))
+            )))
             .unwrap();
         view.update(cx, |terminal, cx| terminal.poll(cx));
         #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -3520,7 +3524,7 @@ mod clipboard_interaction_tests {
     }
 
     #[gpui_kit::test]
-    fn windows_ctrl_c_and_insert_shortcuts_and_root_copy_override(cx: &mut TestAppContext) {
+    fn copy_and_paste_use_the_focused_element(cx: &mut TestAppContext) {
         struct RootHarness {
             terminal: gpui::Entity<Terminal>,
         }
@@ -3533,7 +3537,7 @@ mod clipboard_interaction_tests {
                 div()
                     .key_context("Root")
                     .size_full()
-                    .on_action(|_: &gpui_kit::base::input::Copy, _, cx| {
+                    .on_action(|_: &Copy, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string("STOLEN_BY_ROOT".into()));
                     })
                     .child(self.terminal.clone())
@@ -3557,6 +3561,7 @@ mod clipboard_interaction_tests {
         backend.term = Arc::new(FairMutex::new(term));
         cx.update(|cx| {
             gpui_kit::init(cx);
+            crate::app::bind_keys(cx);
             super::bind_keys(cx);
             cx.set_global(crate::config::Config {
                 copy_on_select: false,
@@ -3614,16 +3619,72 @@ mod clipboard_interaction_tests {
         });
         assert_eq!(terminal.read_with(cx, |t, _| t.typed.clone()), "copiedword");
 
-        // Root's `Copy` action must never steal Ctrl+C / Cmd+C from a focused Terminal.
+        // Clipboard shortcuts and the actions dispatched by the Edit menu share the focus path.
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+        let before_copy = terminal.read_with(cx, |t, _| t.last_input());
         cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("untouched".into())));
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-c"
         } else {
-            "ctrl-c"
+            "ctrl-shift-c"
         });
-        assert_ne!(
+        assert_eq!(
             cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text())),
-            Some("STOLEN_BY_ROOT".into())
+            Some("copiedword".into())
+        );
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("menu copy".into()));
+            window.dispatch_action(Box::new(Copy), cx);
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text())),
+            Some("copiedword".into())
+        );
+        assert_eq!(terminal.read_with(cx, |t, _| t.last_input()), before_copy);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(" shortcut".into())));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-shift-v"
+        });
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(" menu".into()));
+            window.dispatch_action(Box::new(Paste), cx);
+        });
+        assert_eq!(
+            terminal.read_with(cx, |t, _| t.typed.clone()),
+            "copiedword shortcut menu"
+        );
+
+        // The terminal search field is an editor nested inside the terminal component.
+        cx.update(|window, cx| {
+            terminal.update(cx, |t, cx| t.toggle_search(window, cx));
+        });
+        let search = terminal.read_with(cx, |t, _| t.search_input.clone().unwrap());
+        cx.update(|window, cx| {
+            search.update(cx, |input, cx| {
+                input.set_value("search text", window, cx);
+                input.select_all(window, cx);
+            });
+        });
+        cx.update(|window, cx| window.dispatch_action(Box::new(Copy), cx));
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|i| i.text())),
+            Some("search text".into())
+        );
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("search paste".into()));
+            window.dispatch_action(Box::new(Paste), cx);
+        });
+        assert_eq!(
+            search.read_with(cx, |input, _| input.value()),
+            "search paste"
+        );
+        assert_eq!(
+            terminal.read_with(cx, |t, _| t.typed.clone()),
+            "copiedword shortcut menu"
         );
     }
 }
@@ -3632,7 +3693,7 @@ impl EventListener for Proxy {
         if matches!(event, Event::Wakeup | Event::MouseCursorDirty) {
             self.dirty.store(true, Ordering::Relaxed);
         } else {
-            let _ = self.sender.send(event);
+            let _ = self.sender.send(PtyOutput::Event(event));
         }
     }
 }
